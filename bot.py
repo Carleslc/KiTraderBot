@@ -1,247 +1,180 @@
-#!/usr/bin/python3.6
+#!/usr/bin/python3
 # -*- coding: utf-8 -*-
 
-import pytz
-import logging
+"""
+KiTraderBot - Telegram Trading Bot
+=================================
+
+This bot provides trading functionality through Telegram, supporting:
+- User management (admin, premium, basic users)
+- Solana token tracking and trading
+- Simulated trading operations
+- Price monitoring and alerts
+"""
+
+import os
+import sys
 import json
-import gmail as alerts
-import bitstamp as trading
+import logging
+import asyncio
+import asyncpg
+from telegram.ext import Application, CommandHandler
+from scripts.solana.bot_commands import BotCommands
+from scripts.solana.trading_engine import TradingEngine
+from scripts.solana.token_tracker import TokenTracker
+from scripts.solana.birdeye_client import BirdeyeClient
 
-from os import path
-from telegram import Bot
-from telegram.ext import Updater, CommandHandler, MessageHandler, Filters
-from telegram.error import Unauthorized, TimedOut
-from datetime import datetime, timedelta
+# Setup logging
+logging.basicConfig(
+    level=logging.INFO,
+    format='%(asctime)s - %(name)s - %(levelname)s - %(message)s',
+    handlers=[logging.StreamHandler(sys.stdout)]
+)
+logger = logging.getLogger(__name__)
 
-try:
-    with open("tokens/telegram", 'r') as telegram_token:
-        TELEGRAM_API_TOKEN = telegram_token.read().strip()
-except FileNotFoundError:
-    print("tokens/telegram not found!")
-    exit(1)
-
-try:
-    with open("superusers", 'r') as users:
-        SUPERUSERS = set(users.read().split('\n'))
-except FileNotFoundError:
-    SUPERUSERS = set()
-
-def debug(update, answer):
-    print(f"{datetime.now()} - {update.message.from_user.username} ({update.message.chat_id}): {update.message.text}\n{answer}\n")
-
-def reply(update, text):
-    debug(update, text)
-    update.message.reply_text(text)
-
-def is_superuser(update):
-    return update.message.from_user.username in SUPERUSERS
-
-def restricted(handler):
-    def response(update, context, **kwargs):
-        if is_superuser(update):
-            handler(update, context, **kwargs)
-        else:
-            reply(update, "You're not allowed to use this command.")
-    return response
-
-# BASIC AND DEFAULT HANDLERS
-
-def start(update, context):
-    user = update.message.from_user
-    superuser = is_superuser(update)
-    text = f"Hi, {user.first_name}! I'm {NAME}, your trading assistant!\n\nAvailable commands:"
-    # Basic commands
-    text += "\n/start - Shows this message"
-    text += "\n/ping - Test connection with trading API"
-    text += "\n/list - Show the available symbols"
-    text += "\n/price symbol - Current price for provided symbol"
-    # Account commands
-    text += "\n/newAccount [balance] [currency] - Creates an account for mock trading (free)"
-    text += "\n\te.g. /newAccount 1000 USD"
-    text += "\n/deleteAccount - Deletes your trading account"
-    if superuser:
-        text += f"\n/account [{NAME}, {user.username}] - View your account or the bot account"
-        text += f"\n/history [{NAME}, {user.username}] - View your trades or the bot trades"
-    else:
-        text += f"\n/account - View your account"
-        text += f"\n/history - View your trades"
-    text += "\n/trade [BUY, SELL] amount symbol [comment] - Order a trade for your account"
-    text += "\n\te.g. /trade BUY 0.1 ETH"
-    text += "\n/tradeAll [BUY, SELL] symbol [comment] - Order a trade for your account with maximum available amount"
-    text += "\n\te.g. /tradeAll BUY BTC"
-    text += f"\nTrading Fee: {trading.FEE * 100}%"
-    # Auto-trading commands
-    if superuser:
-        text += f"\n/subscribe - Receive updates from the {NAME} auto-trading account"
-        text += f"\n/unsubscribe - Stop receiving updates from the {NAME} auto-trading account"
-        text += f"\n/update - Forces an update of the {NAME} auto-trading subscription"
-    reply(update, text)
-
-def unknown(update, context):
-    reply(update, f"Sorry, I didn't understand command {update.message.text}.")
-
-def wrap(f):
-    def response(update, context):
-        reply(update, f())
-    return response
-
-def send(f, args=False):
-    if args:
-        def response(update, context):
-            reply(update, f(update.message.from_user.username, ' '.join(context.args)))
-    else:
-        def response(update, context):
-            reply(update, f(update.message.from_user.username))
-    return response
-
-def account(f):
-    def response(update, context):
-        reply(update, f(NAME, update.message.from_user.username, is_superuser(update), ' '.join(context.args)))
-    return response
-
-# SUBSCRIPTIONS
-
-SUBSCRIPTIONS = dict() # users to job
-
-UPDATE_ALERTS_SECONDS = 900
-
-lastUpdate = alerts.get_last_alert_date() or datetime.now(pytz.UTC) - timedelta(hours=24)
-newAlerts = []
-updating = False
-
-def update_alerts(force=False):
-    global lastUpdate, newAlerts, updating
-    if updating or not alerts.ENABLED:
-        return
-    updating = True
-    now = datetime.now(pytz.UTC)
-    newAlerts = []
-    if force or lastUpdate < now - timedelta(seconds=UPDATE_ALERTS_SECONDS // 2):
-        try:
-            newAlerts = alerts.update_alerts()
-            lastUpdate = now
-        except Exception:
-            logging.exception("Cannot update alerts")
-    updating = False
-
-def subscription_update(bot, chat_id, force=False):
-    update_alerts(force)
-    for _, newAlertText in newAlerts:
-        if not trading.existsAccount(NAME):
-            trading.newAccount(NAME)
-        result = trading.tradeAll(NAME, newAlertText)
-        if 'BUY' not in result and 'SELL' not in result:
-            result = newAlertText + '\n' + result
-        text = f"🚨 New Alert!\n\n{result}"
-        print(text)
-        bot.send_message(chat_id=chat_id, text=text)
-
-def subscription_job(context):
-    subscription_update(context.bot, chat_id=context.job.context)
-
-def force_update(update, context):
-    if not alerts.ENABLED:
-        reply(update, "Alerts are disabled.")
-        return
-    reply(update, "Updating. Please, wait a few seconds.")
-    subscription_update(context.bot, update.message.chat_id, force=True)
-    if not newAlerts:
-        reply(update, "Alerts are up to date.")
-
-def loadSubscriptions():
-    global updater
-    if path.isfile('subscriptions'):
-        with open('subscriptions', 'r') as subscriptionsFile:
-            subscriptionUsers = json.load(subscriptionsFile)
-            for subscriber in subscriptionUsers:
-                job = updater.job_queue.run_repeating(subscription_job, interval=UPDATE_ALERTS_SECONDS, first=30, context=subscriber['chat_id'])
-                SUBSCRIPTIONS[subscriber['user']] = job
-
-def saveSubscriptions():
-    with open('subscriptions', 'w') as subscriptionsFile:
-        json.dump([{ 'user': user, 'chat_id': job.context } for user, job in SUBSCRIPTIONS.items()], subscriptionsFile)
-
-def subscribe(update, context):
-    user = update.message.from_user.username
-    if user not in SUBSCRIPTIONS:
-        job = context.job_queue.run_repeating(subscription_job, interval=UPDATE_ALERTS_SECONDS, first=0, context=update.message.chat_id)
-        SUBSCRIPTIONS[user] = job
-        reply(update, f"Now you are subscribed to {NAME} trades.")
-    else:
-        reply(update, "Already subscribed.")
-
-def __unsubscribe(update):
-    user = update.message.from_user.username
-    if user in SUBSCRIPTIONS:
-        SUBSCRIPTIONS[user].schedule_removal()
-        SUBSCRIPTIONS.pop(user)
-        return "Unsubscribed successfully."
-    else:
-        return "You are not subscribed."
-
-def unsubscribe(update, context):
-    reply(update, __unsubscribe(update))
-
-# INITIALIZATION
-print("Starting bot...")
-
-bot = Bot(TELEGRAM_API_TOKEN)
-NAME = bot.get_me().first_name
-updater = Updater(TELEGRAM_API_TOKEN, use_context=True)
-dispatcher = updater.dispatcher
-
-# ERROR HANDLING
-logging.basicConfig(format='%(asctime)s - %(name)s - %(levelname)s - %(message)s', level=logging.WARN)
-
-def error_callback(update, context):
+async def start_command(update, context):
+    """Handle the /start command"""
     try:
-        raise context.error
-    except Unauthorized:
-        __unsubscribe(update)
-    except TimedOut:
-        pass
+        async with context.bot_data['db_pool'].acquire() as conn:
+            user_id = update.effective_user.id
+            user = await conn.fetchrow('SELECT * FROM users WHERE telegram_id = $1', user_id)
+            
+            if not user:
+                await conn.execute(
+                    'INSERT INTO users (telegram_id, username, role) VALUES ($1, $2, $3)',
+                    user_id, update.effective_user.username, 'basic'
+                )
+                await update.message.reply_text('Welcome! You have been registered as a new user.')
+            else:
+                await update.message.reply_text(f'Welcome back! Your role is: {user["role"]}')
+    except Exception as e:
+        logger.error(f"Database error in start_command: {e}")
+        await update.message.reply_text("An error occurred. Please try again later.")
 
-print('Adding command handlers...')
+async def error_handler(update, context):
+    """Handle errors"""
+    logger.error(f"Error: {context.error}")
 
-dispatcher.add_error_handler(error_callback)
+def load_config():
+    """Load configuration from config.json"""
+    try:
+        config_path = os.path.join(os.path.dirname(__file__), 'config.json')
+        with open(config_path, 'r') as f:
+            return json.load(f)
+    except Exception as e:
+        logger.error(f"Failed to load config: {e}")
+        raise
 
-# TRADING HANDLERS
-dispatcher.add_handler(CommandHandler('ping', wrap(trading.ping)))
-dispatcher.add_handler(CommandHandler('price', send(trading.price, args=True)))
-dispatcher.add_handler(CommandHandler('list', send(trading.list_symbols)))
-dispatcher.add_handler(CommandHandler('account', account(trading.account)))
-dispatcher.add_handler(CommandHandler('history', account(trading.history)))
-dispatcher.add_handler(CommandHandler('trade', send(trading.trade, args=True)))
-dispatcher.add_handler(CommandHandler('tradeAll', send(trading.tradeAll, args=True)))
-dispatcher.add_handler(CommandHandler('newAccount', send(trading.newAccount, args=True)))
-dispatcher.add_handler(CommandHandler('deleteAccount', send(trading.deleteAccount)))
-dispatcher.add_handler(CommandHandler('subscribe', restricted(subscribe), pass_job_queue=True))
-dispatcher.add_handler(CommandHandler('unsubscribe', restricted(unsubscribe)))
-dispatcher.add_handler(CommandHandler('update', restricted(force_update)))
+async def init_database(config):
+    """Initialize database connection pool"""
+    try:
+        db_config = config['database']
+        pool = await asyncpg.create_pool(
+            host=db_config['host'],
+            port=db_config['port'],
+            database=db_config['database'],
+            user=db_config['user'],
+            password=db_config['password'],
+            min_size=5,
+            max_size=10
+        )
+        async with pool.acquire() as conn:
+            version = await conn.fetchval('SELECT version()')
+            logger.info(f"Connected to PostgreSQL: {version}")
+        return pool
+    except Exception as e:
+        logger.error(f"Database initialization failed: {e}")
+        raise
 
-# TODO: Command /selectApi [Bitstamp | Binance]
+async def init_components(application: Application, db_pool):
+    """Initialize bot components"""
+    try:
+        # Initialize BirdEye client
+        birdeye_client = BirdeyeClient(application.bot_data['birdeye_api_key'])
+        
+        # Initialize TokenTracker
+        token_tracker = TokenTracker(db_pool, birdeye_client)
+        
+        # Initialize TradingEngine
+        trading_engine = TradingEngine(db_pool, token_tracker, birdeye_client)
+        await trading_engine.initialize()
+        
+        # Initialize BotCommands
+        bot_commands = BotCommands(trading_engine, token_tracker)
+        
+        # Store in application context
+        application.bot_data.update({
+            'birdeye_client': birdeye_client,
+            'token_tracker': token_tracker,
+            'trading_engine': trading_engine,
+            'bot_commands': bot_commands
+        })
+        
+        return bot_commands
+        
+    except Exception as e:
+        logger.error(f"Failed to initialize components: {e}")
+        raise
 
-# DEFAULT HANDLERS
-dispatcher.add_handler(CommandHandler('start', start))
-dispatcher.add_handler(MessageHandler(Filters.command, unknown))
-dispatcher.add_handler(MessageHandler(Filters.text, start))
+async def post_init(application: Application):
+    """Post initialization hook"""
+    # Initialize database
+    config = application.bot_data['config']
+    db_pool = await init_database(config)
+    application.bot_data['db_pool'] = db_pool
+    
+    # Initialize components
+    bot_commands = await init_components(application, db_pool)
+    
+    # Add command handlers
+    application.add_handler(CommandHandler("start", bot_commands.cmd_start))
+    application.add_handler(CommandHandler("commands", bot_commands.cmd_commands))
+    application.add_handler(CommandHandler("test_mode", bot_commands.cmd_test_mode))
+    
+    # Add callback query handler
+    from telegram.ext import CallbackQueryHandler
+    application.add_handler(CallbackQueryHandler(bot_commands.callback_handler))
+    
+    logger.info("Bot initialized successfully!")
 
-# START
-print('Loading trading API...')
-trading.load()
+async def post_shutdown(application: Application):
+    """Post shutdown hook"""
+    if 'db_pool' in application.bot_data:
+        await application.bot_data['db_pool'].close()
+        logger.info("Database connection closed")
 
-print('Loading subscriptions...')
-loadSubscriptions()
+def main():
+    """Main function to run the bot"""
+    try:
+        # Load config
+        config = load_config()
+        
+        # Create application
+        application = (
+            Application.builder()
+            .token(config['telegram_token'])
+            .post_init(post_init)
+            .post_shutdown(post_shutdown)
+            .build()
+        )
+        
+        # Store config in bot_data
+        application.bot_data['config'] = config
+        application.bot_data['birdeye_api_key'] = config['birdeye_api_key']
 
-updater.start_polling()
+        # Add error handler only (other handlers added in post_init)
+        application.add_error_handler(error_handler)
+        
+        # Start the bot
+        logger.info("Starting bot...")
+        application.run_polling(drop_pending_updates=True)
 
-print(f"\n{NAME} Started!\n")
+    except KeyboardInterrupt:
+        logger.info("Bot stopped by user")
+    except Exception as e:
+        logger.error(f"Bot failed: {e}")
+        sys.exit(1)
 
-updater.idle()
+if __name__ == '__main__':
+    main()
 
-# STOP
-print("Saving accounts...")
-trading.save()
-saveSubscriptions()
-
-print("Done! Goodbye!")
